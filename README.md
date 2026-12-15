@@ -1,19 +1,30 @@
 ## Qué es
 
-Página estática con los resultados de los Leones del Escogido (LIDOM), el FC Barcelona (LaLiga) y los
-Philadelphia 76ers (NBA), desde la temporada 2011-12 hasta la actual.
+Página estática con los resultados y la **posición en la tabla** de los Leones del Escogido, el FC Barcelona y los
+Philadelphia 76ers, en cada competición donde juegan, desde la temporada 2011-12 hasta la actual:
 
-- `scripts/actualizar.mjs` (Node 20+, sin dependencias) descarga los juegos terminados de ESPN (NBA y LaLiga)
-  y de statsapi.mlb.com (LIDOM) y los guarda en `datos/*.json`. Ninguna fuente pide clave.
-- `.github/workflows/actualizar.yml` lo corre cada día a las 10:23 UTC y hace commit de `datos/`; Vercel redespliega.
+| Equipo | Competiciones |
+|---|---|
+| Escogido | LIDOM (temporada regular, Round Robin, Serie final) y Serie del Caribe cuando fue campeón |
+| Barça | LaLiga, Champions League, Copa del Rey, Supercopa de España, Supercopa de Europa, Mundial de Clubes, Europa League |
+| 76ers | Temporada regular (Este), NBA Cup, Play-In, Playoffs |
+
+- `scripts/actualizar.mjs` (Node 20+, sin dependencias) descarga juegos, tablas y rondas de ESPN (NBA y fútbol) y de
+  statsapi.mlb.com (LIDOM y Serie del Caribe), y escribe `datos/*.json`. Ninguna fuente pide clave.
+- `.github/workflows/actualizar.yml` lo corre cada día a las 10:23 UTC (rehace la temporada actual y la anterior) y hace
+  commit de `datos/`; Vercel redespliega. Si falla un equipo, se conservan sus datos anteriores y se guardan los demás.
 - La página solo lee sus propios JSON y pinta con `textContent`; las cabeceras de seguridad están en `vercel.json`.
 
-Las fuentes no son oficiales de las ligas. Ejemplo conocido: ESPN da al Barça 2011-12 un 27-8-3 (oficial: 28-7-3).
+Las fuentes no son oficiales de las ligas y alguna cifra puede diferir: ESPN da al Barça 2011-12 un 27-8-3 (oficial:
+28-7-3). La tabla de la Serie del Caribe se calcula con los juegos de la fase de grupos (en 2012 y 2013 la fuente no
+etiqueta las fases); la del Round Robin de la LIDOM también, con desempate por el juego de desempate si lo hubo. La NBA
+Cup no tiene tabla de grupo: solo el récord del equipo.
 
 ## Ejecutar en local
 
 ```powershell
-node scripts/actualizar.mjs --todo   # baja las 16 temporadas; sin --todo, solo la temporada en curso
+node scripts/actualizar.mjs --todo   # baja las 16 temporadas; sin --todo, la actual y la anterior
+node --test scripts/                 # pruebas, sin red
 npx serve .                          # o cualquier servidor estático
 ```
 

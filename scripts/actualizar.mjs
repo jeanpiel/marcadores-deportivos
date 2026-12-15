@@ -1,89 +1,411 @@
-// Descarga los resultados de los tres equipos y los guarda en datos/<id>.json.
+// Descarga resultados, tablas y rondas de los tres equipos y los guarda en datos/<id>.json.
 // Uso: node scripts/actualizar.mjs          -> solo la temporada en curso (lo que corre a diario)
-//      node scripts/actualizar.mjs --todo   -> las últimas 15 temporadas (o si falta el archivo)
-// Fuentes públicas sin clave: ESPN (NBA, LaLiga) y statsapi.mlb.com (LIDOM).
+//      node scripts/actualizar.mjs --todo   -> las últimas 15 temporadas (o si falta el archivo / tiene el formato viejo)
+// Fuentes públicas sin clave: ESPN (NBA y fútbol) y statsapi.mlb.com (LIDOM y Serie del Caribe).
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const ANIOS = 15;
+const MLB = "https://statsapi.mlb.com/api/v1";
+const ESPN = "https://site.api.espn.com/apis";
+const ESCOGIDO = 671, BARCA = 83, SIXERS = 20;
+const RD_SERIE_DEL_CARIBE = 1191; // la selección que juega la Serie es el campeón de la LIDOM
+
+// ---------------------------------------------------------------------------
+// Funciones puras (probadas en actualizar.test.mjs)
+// ---------------------------------------------------------------------------
+
+const num = (x) => (x === null || x === undefined || x === "" || !Number.isFinite(+x) ? null : +x);
+const limpiar = (s) => String(s ?? "").trim().slice(0, 60);
+export const etiqueta = (inicio) => `${inicio}-${String((inicio + 1) % 100).padStart(2, "0")}`;
+
+const RONDAS = [
+  [/group|grupos/i, "Fase de grupos"], [/league phase/i, "Fase liga"], [/play-?offs?/i, "Play-off"],
+  [/quarter/i, "Cuartos de final"], [/semi/i, "Semifinales"], [/third place|3rd place/i, "Tercer puesto"],
+  [/(1st|first) round/i, "Primera ronda"], [/(2nd|second) round/i, "Segunda ronda"],
+  [/(3rd|third) round/i, "Tercera ronda"], [/^final/i, "Final"],
+];
+
+export function traducirRonda(texto, estricto = false) {
+  const t = String(texto ?? "").trim();
+  const r = t.match(/round of (\d+)/i);
+  if (r) return { 16: "Octavos de final", 32: "Dieciseisavos de final" }[r[1]] ?? `Ronda de ${r[1]}`;
+  for (const [re, es] of RONDAS) if (re.test(t)) return es;
+  return estricto ? "" : limpiar(t); // estricto: una nota libre ("2nd Leg - … on aggregate") no es una ronda
+}
+
+// Los datos vienen de fuera: solo pasan números finitos y textos recortados.
+export function juego(fecha, rival, local, nuestro, suyo, fase, gano) {
+  const n = num(nuestro), s = num(suyo);
+  if (!/^\d{4}-\d{2}-\d{2}/.test(fecha) || n === null || s === null) return null;
+  const j = { fecha: fecha.slice(0, 10), rival: limpiar(rival), local: !!local, nuestro: n, suyo: s, fase: limpiar(fase) };
+  if (n === s && typeof gano === "boolean") j.gano = gano; // empate decidido en prórroga o penaltis
+  return j;
+}
+
+export const ganado = (j) => j.nuestro > j.suyo || (j.nuestro === j.suyo && j.gano === true);
+
+// juegos en orden cronológico; la última ronda jugada es hasta donde llegó
+export function resumenCopa(asc) {
+  const u = asc.at(-1);
+  if (!u) return "";
+  return u.fase === "Final" ? (ganado(u) ? "Campeón" : "Subcampeón") : u.fase;
+}
+
+// Supercopas: una final, a veces a ida y vuelta sin etiqueta de ronda (gana el global)
+export function resumenFinal(asc, { cuatroEquipos = false } = {}) {
+  const u = asc.at(-1);
+  if (!u) return "";
+  if (u.fase && u.fase !== "Final") return u.fase;
+  if (cuatroEquipos && asc.length === 1 && !ganado(u)) return "Semifinales";
+  const a = asc.at(-2);
+  const dobles = a && a.rival === u.rival && !a.fase;
+  const nuestro = u.nuestro + (dobles ? a.nuestro : 0), suyo = u.suyo + (dobles ? a.suyo : 0);
+  return nuestro > suyo || (nuestro === suyo && u.gano === true) ? "Campeón" : "Subcampeón";
+}
+
+// Si la fuente no trae posición, se ordena por victorias; si la trae, se respeta.
+export function numerar(filas) {
+  const ok = filas.every((f) => f.pos > 0);
+  const orden = [...filas].sort(ok ? (a, b) => a.pos - b.pos : (a, b) => b.g - a.g || a.p - b.p);
+  return orden.map((f, i) => ({ ...f, pos: ok ? f.pos : i + 1 }));
+}
+
+// partidos: [{ a: {id, pts}, h: {id, pts}, desempate? }]. Un juego de desempate no suma al récord:
+// solo decide el orden entre equipos empatados.
+export function tablaDesdeJuegos(partidos, miId, nombres = new Map()) {
+  const m = new Map(), gana = new Set();
+  for (const { a, h, desempate } of partidos) {
+    if (desempate) { gana.add(a.pts > h.pts ? `${a.id}>${h.id}` : `${h.id}>${a.id}`); continue; }
+    for (const [x, y] of [[a, h], [h, a]]) {
+      const f = m.get(x.id) ?? { id: x.id, pj: 0, g: 0, p: 0 };
+      f.pj++;
+      if (x.pts > y.pts) f.g++; else if (x.pts < y.pts) f.p++;
+      m.set(x.id, f);
+    }
+  }
+  const dif = (x, y) => (gana.has(`${x.id}>${y.id}`) ? -1 : gana.has(`${y.id}>${x.id}`) ? 1 : 0);
+  return [...m.values()].sort((x, y) => y.g - x.g || x.p - y.p || dif(x, y)).map((f, i) => ({
+    pos: i + 1, equipo: limpiar(nombres.get(f.id) ?? `Equipo ${f.id}`), pj: f.pj, g: f.g, p: f.p,
+    ...(f.id === miId ? { yo: true } : {}),
+  }));
+}
+
+const stat = (e, n) => num(e.stats?.find((s) => s.name === n)?.value);
+
+// standings de ESPN -> tabla del grupo/conferencia donde está el equipo (null si no juega ahí)
+export function tablaEspn(standings, idEquipo, { nba = false } = {}) {
+  const id = String(idEquipo);
+  const hijo = (standings.children ?? []).find((c) => c.standings?.entries?.some((e) => String(e.team?.id) === id));
+  if (!hijo) return null;
+  const filas = hijo.standings.entries.map((e) => {
+    const g = stat(e, "wins"), p = stat(e, "losses"), emp = stat(e, "ties");
+    return {
+      pos: stat(e, nba ? "playoffSeed" : "rank") ?? 0, equipo: limpiar(e.team?.displayName),
+      pj: stat(e, "gamesPlayed") ?? (g ?? 0) + (p ?? 0) + (emp ?? 0), g: g ?? 0,
+      ...(nba || emp === null ? {} : { e: emp }), p: p ?? 0, ...(nba ? {} : { pts: stat(e, "points") ?? 0 }),
+      ...(String(e.team?.id) === id ? { yo: true } : {}),
+    };
+  });
+  return { grupo: hijo.name ?? "", filas: numerar(filas) };
+}
+
+export function etiquetaGrupo(nombre = "") {
+  const g = nombre.match(/group\s+([a-z])\b/i);
+  if (g) return `Grupo ${g[1].toUpperCase()}`;
+  return /league phase/i.test(nombre) ? "Fase liga" : "";
+}
+
+export function posicionTexto(tabla) {
+  const yo = tabla?.filas.find((f) => f.yo);
+  return yo ? `${yo.pos}.º de ${tabla.filas.length}` : "";
+}
+
+export function rondaNba(titular) {
+  const t = String(titular ?? "");
+  if (/nba finals/i.test(t)) return "Finales de la NBA";
+  if (/(1st|first) round/i.test(t)) return "Primera ronda";
+  if (/semifinals/i.test(t)) return "Semifinales de conferencia";
+  if (/finals/i.test(t)) return "Final de conferencia";
+  return "";
+}
+
+export function faseCopaNba(titular) {
+  const t = String(titular ?? "");
+  return /championship/i.test(t) ? "Final" : traducirRonda(t.split(" - ")[1] ?? "");
+}
+
+const ORDEN_PLAYOFFS = ["Primera ronda", "Semifinales de conferencia", "Final de conferencia", "Finales de la NBA"];
+
+export function resumenPlayoffs(asc) {
+  const llego = Math.max(...asc.map((j) => ORDEN_PLAYOFFS.indexOf(j.fase)));
+  if (llego < 0) return "";
+  const ronda = ORDEN_PLAYOFFS[llego];
+  const serie = asc.filter((j) => j.fase === ronda);
+  const g = serie.filter(ganado).length, p = serie.length - g;
+  if (ronda === "Finales de la NBA") return g > p ? "Campeón" : "Finalista";
+  return g > p ? `${ronda}: avanzó` : `Eliminado en ${ronda[0].toLowerCase()}${ronda.slice(1)}`;
+}
+
+// La NBA Cup es de partidos únicos: ganar un cruce es avanzar, no quedar eliminado.
+export function resumenNbaCup(copa) {
+  const grupos = copa.filter((j) => j.fase === "Fase de grupos");
+  const g = grupos.filter(ganado).length, rec = `${g}-${grupos.length - g}`;
+  const u = copa.at(-1);
+  if (u.fase === "Fase de grupos") return `Fase de grupos: ${rec}`;
+  const sigue = u.fase !== "Final" && ganado(u);
+  return `${sigue ? `${u.fase}: avanzó` : resumenCopa(copa)} (grupo ${rec})`;
+}
+
+// ---------------------------------------------------------------------------
+// Descarga
+// ---------------------------------------------------------------------------
+
+async function json(url) {
+  const r = await fetch(url, { headers: { "user-agent": "marcadores-deportivos" } });
+  if (!r.ok) throw new Error(`${r.status} en ${url}`);
+  return r.json();
+}
+
+// Una competición opcional que falla no tumba el resto: se conserva lo anterior (o se omite).
+async function protegido(id, previo, requerido, fn) {
+  try {
+    return await fn();
+  } catch (e) {
+    if (requerido) throw e; // sin la liga principal no se escribe nada: nunca se pisan datos buenos
+    const viejo = previo?.competiciones?.find((c) => c.id === id);
+    console.warn(`  ${id}: ${e.message}${viejo ? " (se conserva lo anterior)" : ""}`);
+    return viejo ?? null;
+  }
+}
+
+function competicion(id, nombre, tipo, asc, resumen, tabla) {
+  return { id, nombre, tipo, resumen, ...(tabla ? { tabla } : {}), juegos: [...asc].reverse() };
+}
+
+const porFecha = (a, b) => a.fecha.localeCompare(b.fecha);
+
+// ---- ESPN (fútbol y NBA) ----
+
+async function eventos(ruta, id, temporada, tipo) {
+  const extra = tipo ? `&seasontype=${tipo}` : "";
+  const d = await json(`${ESPN}/site/v2/sports/${ruta}/teams/${id}/schedule?season=${temporada}${extra}`);
+  const salida = [];
+  for (const e of d.events ?? []) {
+    const c = e.competitions?.[0];
+    if (!c?.status?.type?.completed) continue;
+    const yo = c.competitors?.find((x) => x.team?.id === String(id));
+    const otro = c.competitors?.find((x) => x !== yo);
+    if (!yo || !otro) continue;
+    const pts = (x) => x.score?.value ?? x.score;
+    salida.push({
+      // ESPN da la hora en UTC: un juego nocturno caería al día siguiente.
+      fecha: new Date(e.date).toLocaleDateString("en-CA", { timeZone: "America/Santo_Domingo" }),
+      rival: otro.team.displayName, local: yo.homeAway === "home", nuestro: pts(yo), suyo: pts(otro),
+      gano: yo.winner ? true : otro.winner ? false : undefined,
+      ronda: e.seasonType?.name ?? "", nota: c.notes?.[0]?.headline ?? c.altGameNote ?? "",
+    });
+  }
+  return salida.sort(porFecha);
+}
+
+const COMPETICIONES_BARCA = [
+  { id: "laliga", nombre: "LaLiga", liga: "esp.1", tipo: "liga", tabla: true, requerido: true },
+  { id: "champions", nombre: "Champions League", liga: "uefa.champions", tipo: "copa", tabla: true },
+  { id: "copa", nombre: "Copa del Rey", liga: "esp.copa_del_rey", tipo: "copa" },
+  { id: "supercopa", nombre: "Supercopa de España", liga: "esp.super_cup", tipo: "copa", finalUnica: true },
+  { id: "supereuropa", nombre: "Supercopa de Europa", liga: "uefa.super_cup", tipo: "copa", finalUnica: true },
+  { id: "mundialito", nombre: "Mundial de Clubes", liga: "fifa.cwc", tipo: "copa" },
+  { id: "europa", nombre: "Europa League", liga: "uefa.europa", tipo: "copa", tabla: true },
+];
+
+async function compFutbol(c, inicio) {
+  const ev = await eventos(`soccer/${c.liga}`, BARCA, inicio, null);
+  const fase = (x) => (c.tipo === "liga" ? "" : c.finalUnica ? traducirRonda(x.nota, true) : traducirRonda(x.ronda));
+  const asc = ev.map((x) => juego(x.fecha, x.rival, x.local, x.nuestro, x.suyo, fase(x), x.gano)).filter(Boolean);
+  if (!asc.length) return null;
+  let tabla = null;
+  if (c.tabla) {
+    const bajar = () => json(`${ESPN}/v2/sports/soccer/${c.liga}/standings?season=${inicio}`).then((j) => tablaEspn(j, BARCA));
+    tabla = c.requerido ? await bajar() : await bajar().catch(() => null);
+    if (tabla) tabla.grupo = etiquetaGrupo(tabla.grupo);
+  }
+  const pos = tabla ? posicionTexto(tabla) : "";
+  let resumen;
+  if (c.tipo === "liga") resumen = pos;
+  else {
+    // La Supercopa de España es de 4 equipos desde la temporada 2019-20 (ESPN no etiqueta la ronda).
+    const fin = c.finalUnica ? resumenFinal(asc, { cuatroEquipos: c.id === "supercopa" && inicio >= 2019 }) : resumenCopa(asc);
+    const grupo = tabla ? tabla.grupo : "";
+    const eliminatorias = asc.some((j) => !/^Fase (de grupos|liga)$/.test(j.fase));
+    const base = pos ? `${grupo ? `${grupo}: ` : ""}${pos}` : "";
+    resumen = base ? (eliminatorias ? `${base} · ${fin}` : base) : fin;
+  }
+  return competicion(c.id, c.nombre, c.tipo, asc, resumen, tabla);
+}
+
+async function barca(inicio, previo) {
+  const comps = [];
+  for (const c of COMPETICIONES_BARCA) {
+    const comp = await protegido(c.id, previo, c.requerido, () => compFutbol(c, inicio));
+    if (comp) comps.push(comp);
+  }
+  return comps;
+}
+
+const COPA_NBA = /in-season tournament|nba cup/i;
+const esCopaEliminatoria = (n) => COPA_NBA.test(n) && !/group play/i.test(n); // no cuentan en la regular
+
+async function sixers(inicio, previo) {
+  const y = inicio + 1; // ESPN numera la NBA por el año en que termina
+  const ev = (tipo) => eventos("basketball/nba", SIXERS, y, tipo);
+  const aJuego = (x, fase) => juego(x.fecha, x.rival, x.local, x.nuestro, x.suyo, fase, x.gano);
+  const todo = await ev(2);
+  const comps = [];
+
+  const reg = todo.filter((x) => !esCopaEliminatoria(x.nota)).map((x) => aJuego(x, "")).filter(Boolean);
+  const tablaVieja = previo?.competiciones?.find((c) => c.id === "regular")?.tabla ?? null;
+  const tabla = await json(`${ESPN}/v2/sports/basketball/nba/standings?season=${y}`).then((j) => tablaEspn(j, SIXERS, { nba: true }))
+    .catch(() => tablaVieja);
+  const conf = tabla && /east/i.test(tabla.grupo) ? "Este" : "Oeste";
+  if (tabla) tabla.grupo = conf;
+  comps.push(competicion("regular", "Temporada regular", "liga", reg, tabla ? `${posicionTexto(tabla)} en el ${conf}` : "", tabla));
+
+  const copa = todo.filter((x) => COPA_NBA.test(x.nota)).map((x) => aJuego(x, faseCopaNba(x.nota))).filter(Boolean);
+  if (copa.length) {
+    comps.push(competicion("copa", "NBA Cup", "copa", copa, resumenNbaCup(copa)));
+  }
+
+  const playIn = await protegido("playin", previo, false, async () => {
+    const asc = (await ev(5)).map((x) => aJuego(x, "Play-In")).filter(Boolean);
+    return asc.length ? competicion("playin", "Play-In", "copa", asc, ganado(asc.at(-1)) ? "Clasificó a playoffs" : "Eliminado en el Play-In") : null;
+  });
+  if (playIn) comps.push(playIn);
+
+  const playoffs = await protegido("playoffs", previo, false, async () => {
+    const asc = (await ev(3)).map((x) => aJuego(x, rondaNba(x.nota) || traducirRonda(x.ronda))).filter(Boolean);
+    return asc.length ? competicion("playoffs", "Playoffs", "copa", asc, resumenPlayoffs(asc)) : null;
+  });
+  if (playoffs) comps.push(playoffs);
+  return comps;
+}
+
+// ---- MLB Stats (LIDOM y Serie del Caribe) ----
+
+const finalizados = (d) => (d.dates ?? []).flatMap((x) => x.games).filter((g) => g.status?.abstractGameState === "Final");
+const partidoMlb = (g) => ({
+  a: { id: g.teams.away.team.id, pts: g.teams.away.score }, h: { id: g.teams.home.team.id, pts: g.teams.home.score },
+  desempate: /tiebreaker/i.test(g.description ?? ""),
+});
+const nombresMlb = (gs) => new Map(gs.flatMap((g) => [g.teams.away, g.teams.home]).filter((l) => l.team.name).map((l) => [l.team.id, l.team.name]));
+
+async function serieDelCaribe(anio) {
+  const gs = finalizados(await json(`${MLB}/schedule?sportId=17&leagueId=162&startDate=${anio}-01-20&endDate=${anio}-02-28`));
+  const fase = (g) => {
+    const d = g.description ?? "";
+    if (/semifinal/i.test(d)) return "Semifinales";
+    if (/^final$|championship/i.test(d)) return "Final";
+    // sin etiqueta (años viejos) o de ronda/grupo = fase de grupos; tercer puesto, desempate… no cuentan en la tabla
+    return d && !/round|group|grupo|regular/i.test(d) ? traducirRonda(d) : "Fase de grupos";
+  };
+  const mios = gs.filter((g) => [g.teams.away.team.id, g.teams.home.team.id].includes(RD_SERIE_DEL_CARIBE));
+  if (!mios.length) return null;
+  const nombres = nombresMlb(gs);
+  const asc = mios.map((g) => {
+    const local = g.teams.home.team.id === RD_SERIE_DEL_CARIBE;
+    const [yo, otro] = local ? [g.teams.home, g.teams.away] : [g.teams.away, g.teams.home];
+    return juego(g.officialDate, nombres.get(otro.team.id) ?? `Equipo ${otro.team.id}`, local, yo.score, otro.score, fase(g));
+  }).filter(Boolean).sort(porFecha);
+  const filas = tablaDesdeJuegos(gs.filter((g) => fase(g) === "Fase de grupos").map(partidoMlb), RD_SERIE_DEL_CARIBE, nombres);
+  const tabla = { grupo: "Fase de grupos", filas };
+  const base = `${posicionTexto(tabla)} en grupos`;
+  const fin = resumenCopa(asc);
+  return competicion("caribe", `Serie del Caribe ${anio}`, "copa", asc, fin === "Fase de grupos" ? base : `${base} · ${fin}`, tabla);
+}
+
+async function escogido(inicio, previo) {
+  const d = await json(`${MLB}/schedule?sportId=17&teamId=${ESCOGIDO}&season=${inicio}&gameType=R,D,F,L,W`);
+  const fin = finalizados(d);
+  const por = (tipo, fase) => fin.filter((g) => g.gameType === tipo).map((g) => {
+    const local = g.teams.home.team.id === ESCOGIDO;
+    const [yo, otro] = local ? [g.teams.home, g.teams.away] : [g.teams.away, g.teams.home];
+    return juego(g.officialDate, otro.team.name, local, yo.score, otro.score, fase);
+  }).filter(Boolean).sort(porFecha);
+
+  const comps = [];
+  const regular = por("R", "");
+  const tablaVieja = previo?.competiciones?.find((c) => c.id === "lidom")?.tabla ?? null;
+  const st = await json(`${MLB}/standings?leagueId=131&season=${inicio}`).catch(() => null);
+  const filas = st === null ? (tablaVieja?.filas ?? []) : numerar((st.records ?? []).flatMap((r) => r.teamRecords).map((t) => ({
+    pos: num(t.leagueRank) ?? 0, equipo: limpiar(t.team.name), pj: t.wins + t.losses, g: t.wins, p: t.losses,
+    ...(t.team.id === ESCOGIDO ? { yo: true } : {}),
+  })));
+  const tabla = filas.length ? { grupo: "", filas } : null;
+  comps.push(competicion("lidom", "LIDOM, temporada regular", "liga", regular, tabla ? posicionTexto(tabla) : "", tabla));
+
+  const rr = por("L", "Round Robin");
+  if (rr.length) {
+    comps.push(await protegido("roundrobin", previo, false, async () => {
+      const liga = finalizados(await json(`${MLB}/schedule?sportId=17&leagueId=131&season=${inicio}&gameType=L`));
+      const t = tablaDesdeJuegos(liga.map(partidoMlb), ESCOGIDO, nombresMlb(liga));
+      return competicion("roundrobin", "LIDOM, Round Robin", "liga", rr, posicionTexto({ filas: t }), { grupo: "", filas: t });
+    }) ?? competicion("roundrobin", "LIDOM, Round Robin", "liga", rr, ""));
+  }
+
+  const serie = por("W", "Serie final");
+  if (serie.length) {
+    const g = serie.filter(ganado).length, campeon = g > serie.length - g;
+    comps.push(competicion("final", "LIDOM, Serie final", "copa", serie, campeon ? "Campeón" : "Subcampeón"));
+    // Solo el campeón de la LIDOM va a la Serie del Caribe, que se juega en febrero del año siguiente.
+    if (campeon) {
+      const c = await protegido("caribe", previo, false, () => serieDelCaribe(inicio + 1));
+      if (c) comps.push(c);
+    }
+  }
+  return comps;
+}
+
+// ---------------------------------------------------------------------------
+
 const hoy = new Date();
 const anio = hoy.getUTCFullYear();
 const mes = hoy.getUTCMonth() + 1;
 
-const etiqueta = (inicio) => `${inicio}-${String((inicio + 1) % 100).padStart(2, "0")}`;
-
-async function json(url) {
-  const r = await fetch(url, { headers: { "user-agent": "marcadores-deportivos" } });
-  if (!r.ok) throw new Error(`${r.status} en ${url}`); // falla entera: nunca se sobrescriben datos buenos con vacíos
-  return r.json();
-}
-
-// Los datos vienen de fuera: solo pasan valores simples con forma conocida.
-function juego(fecha, rival, local, nuestro, suyo, fase) {
-  const n = Number(nuestro), s = Number(suyo);
-  if (!/^\d{4}-\d{2}-\d{2}/.test(fecha) || !Number.isFinite(n) || !Number.isFinite(s)) return null;
-  return { fecha: fecha.slice(0, 10), rival: String(rival).slice(0, 60), local: !!local, nuestro: n, suyo: s, fase };
-}
-
-async function espn(ruta, idEquipo, temporadaApi, tipos) {
-  const juegos = [];
-  for (const tipo of tipos) {
-    const extra = tipo ? `&seasontype=${tipo}` : "";
-    const datos = await json(`https://site.api.espn.com/apis/site/v2/sports/${ruta}/teams/${idEquipo}/schedule?season=${temporadaApi}${extra}`);
-    for (const e of datos.events ?? []) {
-      const c = e.competitions?.[0];
-      if (!c?.status?.type?.completed) continue;
-      const yo = c.competitors.find((x) => x.team?.id === String(idEquipo));
-      const otro = c.competitors.find((x) => x !== yo);
-      if (!yo || !otro) continue;
-      const pts = (x) => x.score?.value ?? x.score;
-      // ESPN da la hora en UTC: un juego nocturno caería al día siguiente.
-      const fecha = new Date(e.date).toLocaleDateString("en-CA", { timeZone: "America/Santo_Domingo" });
-      const j = juego(fecha, otro.team.displayName, yo.homeAway === "home", pts(yo), pts(otro),
-        tipo === 3 ? "Playoffs" : "Regular");
-      if (j) juegos.push(j);
-    }
-  }
-  return juegos;
-}
-
-async function lidom(inicio) {
-  const datos = await json(`https://statsapi.mlb.com/api/v1/schedule?sportId=17&teamId=671&season=${inicio}&gameType=R,D,L,F,W`);
-  const juegos = [];
-  for (const g of (datos.dates ?? []).flatMap((d) => d.games)) {
-    if (g.status?.abstractGameState !== "Final") continue;
-    const local = g.teams.home.team.id === 671;
-    const [yo, otro] = local ? [g.teams.home, g.teams.away] : [g.teams.away, g.teams.home];
-    const j = juego(g.officialDate, otro.team.name, local, yo.score, otro.score, g.gameType === "R" ? "Regular" : "Postemporada");
-    if (j) juegos.push(j);
-  }
-  return juegos;
-}
-
-// inicio = año en que arranca la temporada en curso para cada liga.
 const EQUIPOS = [
-  { id: "escogido", nombre: "Leones del Escogido", liga: "LIDOM", inicio: mes >= 9 ? anio : anio - 1,
-    bajar: (i) => lidom(i) },
-  { id: "barcelona", nombre: "FC Barcelona", liga: "LaLiga", inicio: mes >= 7 ? anio : anio - 1,
-    bajar: (i) => espn("soccer/esp.1", 83, i, [null]) },
-  { id: "sixers", nombre: "Philadelphia 76ers", liga: "NBA", inicio: mes >= 9 ? anio : anio - 1,
-    bajar: (i) => espn("basketball/nba", 20, i + 1, [2, 3]) },
+  { id: "escogido", nombre: "Leones del Escogido", liga: "LIDOM", inicio: mes >= 9 ? anio : anio - 1, construir: escogido },
+  { id: "barcelona", nombre: "FC Barcelona", liga: "LaLiga", inicio: mes >= 7 ? anio : anio - 1, construir: barca },
+  { id: "sixers", nombre: "Philadelphia 76ers", liga: "NBA", inicio: mes >= 9 ? anio : anio - 1, construir: sixers },
 ];
 
-const todo = process.argv.includes("--todo");
-await mkdir("datos", { recursive: true });
-for (const eq of EQUIPOS) {
-  const archivo = `datos/${eq.id}.json`;
-  let previo = null;
-  try { previo = JSON.parse(await readFile(archivo, "utf8")); } catch { /* primera vez */ }
-  const temporadas = { ...(previo?.temporadas ?? {}) };
-  const desde = todo || !previo ? eq.inicio - ANIOS : eq.inicio;
-  for (let i = desde; i <= eq.inicio; i++) {
-    const juegos = (await eq.bajar(i)).sort((a, b) => b.fecha.localeCompare(a.fecha));
-    if (juegos.length) temporadas[etiqueta(i)] = juegos;
+async function main() {
+  const todo = process.argv.includes("--todo");
+  await mkdir("datos", { recursive: true });
+  for (const eq of EQUIPOS) {
+    const archivo = `datos/${eq.id}.json`;
+    let previo = null;
+    try { previo = JSON.parse(await readFile(archivo, "utf8")); } catch { /* primera vez */ }
+    const temporadas = { ...(previo?.temporadas ?? {}) };
+    const formatoViejo = Object.values(temporadas).some((t) => Array.isArray(t));
+    // A diario se rehacen la temporada en curso y la anterior (correcciones tardías, cambio de año de la fuente).
+    const desde = todo || !previo || formatoViejo ? eq.inicio - ANIOS : eq.inicio - 1;
+    if (formatoViejo) for (const t of Object.keys(temporadas)) delete temporadas[t];
+    for (let i = desde; i <= eq.inicio; i++) {
+      try {
+        const competiciones = await eq.construir(i, temporadas[etiqueta(i)]);
+        if (competiciones.some((c) => c.juegos.length)) temporadas[etiqueta(i)] = { competiciones };
+      } catch (e) {
+        // un fallo no tumba al resto ni pisa datos buenos: se conserva lo que había y el proceso termina con error
+        console.error(`${eq.id} ${etiqueta(i)}: ${e.message}`);
+        process.exitCode = 1;
+      }
+    }
+    for (const t of Object.keys(temporadas)) if (Number(t.slice(0, 4)) < eq.inicio - ANIOS) delete temporadas[t];
+    const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), temporadas };
+    await writeFile(`${archivo}.tmp`, JSON.stringify(salida));
+    await rename(`${archivo}.tmp`, archivo);
+    console.log(eq.id, Object.keys(temporadas).length, "temporadas");
   }
-  for (const t of Object.keys(temporadas)) if (Number(t.slice(0, 4)) < eq.inicio - ANIOS) delete temporadas[t];
-  const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), temporadas };
-  await writeFile(`${archivo}.tmp`, JSON.stringify(salida));
-  await rename(`${archivo}.tmp`, archivo);
-  console.log(eq.id, Object.keys(temporadas).length, "temporadas");
 }
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();
