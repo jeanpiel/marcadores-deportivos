@@ -21,3 +21,11 @@ __pycache__/
 *.local.txt
 .DS_Store
 Thumbs.db
+
+# Añadido por publicar-github
+!.env.sample
+!.env.template
+*.db-journal
+*.db-wal
+*.db-shm
+desktop.ini
