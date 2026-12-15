@@ -1,0 +1,23 @@
+# seguridad: nunca publicar
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+credentials*.json
+client_secret*.json
+*.db
+*.sqlite
+*.sqlite3
+*.log
+.vercel/
+node_modules/
+.venv/
+__pycache__/
+*.local.txt
+.DS_Store
+Thumbs.db
