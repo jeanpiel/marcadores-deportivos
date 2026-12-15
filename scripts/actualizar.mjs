@@ -79,8 +79,8 @@ export function tablaDesdeJuegos(partidos, miId, nombres = new Map()) {
   for (const { a, h, desempate } of partidos) {
     if (desempate) { gana.add(a.pts > h.pts ? `${a.id}>${h.id}` : `${h.id}>${a.id}`); continue; }
     for (const [x, y] of [[a, h], [h, a]]) {
-      const f = m.get(x.id) ?? { id: x.id, pj: 0, g: 0, p: 0 };
-      f.pj++;
+      const f = m.get(x.id) ?? { id: x.id, pj: 0, g: 0, p: 0, cf: 0, cc: 0 };
+      f.pj++; f.cf += +x.pts || 0; f.cc += +y.pts || 0;
       if (x.pts > y.pts) f.g++; else if (x.pts < y.pts) f.p++;
       m.set(x.id, f);
     }
@@ -88,11 +88,30 @@ export function tablaDesdeJuegos(partidos, miId, nombres = new Map()) {
   const dif = (x, y) => (gana.has(`${x.id}>${y.id}`) ? -1 : gana.has(`${y.id}>${x.id}`) ? 1 : 0);
   return [...m.values()].sort((x, y) => y.g - x.g || x.p - y.p || dif(x, y)).map((f, i) => ({
     pos: i + 1, equipo: limpiar(nombres.get(f.id) ?? `Equipo ${f.id}`), pj: f.pj, g: f.g, p: f.p,
+    d: detalles({ CF: f.cf, CC: f.cc, DIF: f.cf - f.cc }),
     ...(f.id === miId ? { yo: true } : {}),
   }));
 }
 
 const stat = (e, n) => num(e.stats?.find((s) => s.name === n)?.value);
+const texto = (e, n) => e.stats?.find((s) => s.name === n)?.displayValue;
+
+// Columnas extra de una tabla: {"Encabezado": "valor"}; las vacías no salen.
+export const detalles = (o) => Object.fromEntries(
+  Object.entries(o).filter(([, v]) => v !== undefined && v !== null && v !== "").map(([k, v]) => [k, limpiar(v)]));
+
+const DETALLES_NBA = { PCT: "winPercent", JD: "gamesBehind", Local: "Home", Visita: "Road", Racha: "streak",
+  "Últ. 10": "Last Ten Games", PPJ: "avgPointsFor", "PPJ rival": "avgPointsAgainst" };
+const DETALLES_FUTBOL = { GF: "pointsFor", GC: "pointsAgainst", DG: "pointDifferential" };
+
+export function proximo(fecha, rival, local, competicion, sede, sinHora) {
+  if (!/^\d{4}-\d{2}-\d{2}T/.test(fecha) || Number.isNaN(Date.parse(fecha))) return null;
+  return { fecha: new Date(fecha).toISOString(), rival: limpiar(rival), local: !!local, competicion: limpiar(competicion),
+    sede: limpiar(sede), ...(sinHora ? { sinHora: true } : {}) };
+}
+
+// Se guardan varios: entre una actualización y otra, la página salta los que ya pasaron.
+export const siguientes = (lista) => lista.filter(Boolean).sort((a, b) => a.fecha.localeCompare(b.fecha)).slice(0, 8);
 
 // standings de ESPN -> tabla del grupo/conferencia donde está el equipo (null si no juega ahí)
 export function tablaEspn(standings, idEquipo, { nba = false } = {}) {
@@ -106,6 +125,7 @@ export function tablaEspn(standings, idEquipo, { nba = false } = {}) {
       pj: stat(e, "gamesPlayed") ?? (g ?? 0) + (p ?? 0) + (emp ?? 0), g: g ?? 0,
       ...(nba || emp === null ? {} : { e: emp }), p: p ?? 0, ...(nba ? {} : { pts: stat(e, "points") ?? 0 }),
       ...(String(e.team?.id) === id ? { yo: true } : {}),
+      d: detalles(Object.fromEntries(Object.entries(nba ? DETALLES_NBA : DETALLES_FUTBOL).map(([k, n]) => [k, texto(e, n)]))),
     };
   });
   return { grupo: hijo.name ?? "", filas: numerar(filas) };
@@ -324,6 +344,51 @@ async function serieDelCaribe(anio) {
   return competicion("caribe", `Serie del Caribe ${anio}`, "copa", asc, fin === "Fase de grupos" ? base : `${base} · ${fin}`, tabla);
 }
 
+const record = (t, tipo) => {
+  const r = t.records?.splitRecords?.find((x) => x.type === tipo);
+  return r ? `${r.wins}-${r.losses}` : "";
+};
+
+// ---- próximos juegos ----
+
+async function proximosEscogido() {
+  const dia = (ms) => new Date(Date.now() + ms).toISOString().slice(0, 10);
+  const d = await json(`${MLB}/schedule?sportId=17&teamId=${ESCOGIDO}&startDate=${dia(-864e5)}&endDate=${dia(90 * 864e5)}&hydrate=venue`);
+  return siguientes((d.dates ?? []).flatMap((x) => x.games)
+    .filter((g) => g.status?.abstractGameState !== "Final" && !/postponed|cancel/i.test(g.status?.detailedState ?? ""))
+    .map((g) => {
+      const local = g.teams.home.team.id === ESCOGIDO;
+      const comp = { W: "Serie final", L: "Round Robin" }[g.gameType] ?? "LIDOM";
+      return proximo(g.gameDate, (local ? g.teams.away : g.teams.home).team.name, local, comp, g.venue?.name, g.status.startTimeTBD);
+    }));
+}
+
+async function proximosEspn(url, id, competicion) {
+  const d = await json(url);
+  return (d.events ?? []).map((e) => {
+    const c = e.competitions?.[0];
+    if (c?.status?.type?.state === "post") return null;
+    const yo = c?.competitors?.find((x) => x.team?.id === String(id));
+    const otro = c?.competitors?.find((x) => x !== yo);
+    if (!yo || !otro) return null;
+    return proximo(e.date.replace(/T(\d\d:\d\d)Z$/, "T$1:00Z"), otro.team.displayName, yo.homeAway === "home", competicion,
+      c.venue?.fullName, e.timeValid === false);
+  });
+}
+
+async function proximosBarca() {
+  const listas = await Promise.all(COMPETICIONES_BARCA.map((c) =>
+    proximosEspn(`${ESPN}/site/v2/sports/soccer/${c.liga}/teams/${BARCA}/schedule?fixture=true`, BARCA, c.nombre)));
+  return siguientes(listas.flat());
+}
+
+async function proximosSixers(inicio) {
+  const listas = await Promise.all([[2, "NBA"], [5, "Play-In"], [3, "Playoffs"]].map(([tipo, nombre]) =>
+    proximosEspn(`${ESPN}/site/v2/sports/basketball/nba/teams/${SIXERS}/schedule?season=${inicio + 1}&seasontype=${tipo}`, SIXERS, nombre)));
+  const ayer = new Date(Date.now() - 864e5).toISOString();
+  return siguientes(listas.flat().filter((p) => p && p.fecha > ayer));
+}
+
 async function escogido(inicio, previo) {
   const d = await json(`${MLB}/schedule?sportId=17&teamId=${ESCOGIDO}&season=${inicio}&gameType=R,D,F,L,W`);
   const fin = finalizados(d);
@@ -336,9 +401,11 @@ async function escogido(inicio, previo) {
   const comps = [];
   const regular = por("R", "");
   const tablaVieja = previo?.competiciones?.find((c) => c.id === "lidom")?.tabla ?? null;
-  const st = await json(`${MLB}/standings?leagueId=131&season=${inicio}`).catch(() => null);
+  const st = await json(`${MLB}/standings?leagueId=131&season=${inicio}&hydrate=team`).catch(() => null);
   const filas = st === null ? (tablaVieja?.filas ?? []) : numerar((st.records ?? []).flatMap((r) => r.teamRecords).map((t) => ({
     pos: num(t.leagueRank) ?? 0, equipo: limpiar(t.team.name), pj: t.wins + t.losses, g: t.wins, p: t.losses,
+    d: detalles({ PCT: t.winningPercentage, JD: t.gamesBack, Racha: t.streak?.streakCode,
+      Local: record(t, "home"), Visita: record(t, "away"), "Últ. 10": record(t, "lastTen"), CF: t.runsScored, CC: t.runsAllowed }),
     ...(t.team.id === ESCOGIDO ? { yo: true } : {}),
   })));
   const tabla = filas.length ? { grupo: "", filas } : null;
@@ -373,9 +440,9 @@ const anio = hoy.getUTCFullYear();
 const mes = hoy.getUTCMonth() + 1;
 
 const EQUIPOS = [
-  { id: "escogido", nombre: "Leones del Escogido", liga: "LIDOM", inicio: mes >= 9 ? anio : anio - 1, construir: escogido },
-  { id: "barcelona", nombre: "FC Barcelona", liga: "LaLiga", inicio: mes >= 7 ? anio : anio - 1, construir: barca },
-  { id: "sixers", nombre: "Philadelphia 76ers", liga: "NBA", inicio: mes >= 9 ? anio : anio - 1, construir: sixers },
+  { id: "escogido", nombre: "Leones del Escogido", liga: "LIDOM", inicio: mes >= 9 ? anio : anio - 1, construir: escogido, proximos: proximosEscogido },
+  { id: "barcelona", nombre: "FC Barcelona", liga: "LaLiga", inicio: mes >= 7 ? anio : anio - 1, construir: barca, proximos: proximosBarca },
+  { id: "sixers", nombre: "Philadelphia 76ers", liga: "NBA", inicio: mes >= 9 ? anio : anio - 1, construir: sixers, proximos: proximosSixers },
 ];
 
 async function main() {
@@ -401,7 +468,9 @@ async function main() {
       }
     }
     for (const t of Object.keys(temporadas)) if (Number(t.slice(0, 4)) < eq.inicio - ANIOS) delete temporadas[t];
-    const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), temporadas };
+    let proximos = previo?.proximos ?? [];
+    try { proximos = await eq.proximos(eq.inicio); } catch (e) { console.error(`${eq.id} próximos: ${e.message}`); process.exitCode = 1; }
+    const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), proximos, temporadas };
     await writeFile(`${archivo}.tmp`, JSON.stringify(salida));
     await rename(`${archivo}.tmp`, archivo);
     console.log(eq.id, Object.keys(temporadas).length, "temporadas");

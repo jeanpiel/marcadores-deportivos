@@ -13,6 +13,7 @@ Philadelphia 76ers, en cada competición donde juegan, desde la temporada 2011-1
   statsapi.mlb.com (LIDOM y Serie del Caribe), y escribe `datos/*.json`. Ninguna fuente pide clave.
 - `.github/workflows/actualizar.yml` lo corre cada día a las 10:23 UTC (rehace la temporada actual y la anterior) y hace
   commit de `datos/`; Vercel redespliega. Si falla un equipo, se conservan sus datos anteriores y se guardan los demás.
+- Arriba sale el próximo juego de cada equipo (hora de RD) y cada tabla tiene «Ver detalles» con estadísticas del deporte.
 - La página solo lee sus propios JSON y pinta con `textContent`; las cabeceras de seguridad están en `vercel.json`.
 
 Las fuentes no son oficiales de las ligas y alguna cifra puede diferir: ESPN da al Barça 2011-12 un 27-8-3 (oficial:

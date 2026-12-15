@@ -4,6 +4,7 @@ import test from "node:test";
 import {
   etiqueta, etiquetaGrupo, faseCopaNba, ganado, juego, numerar, posicionTexto, resumenCopa, resumenFinal,
   resumenNbaCup, resumenPlayoffs, rondaNba, tablaDesdeJuegos, tablaEspn, traducirRonda,
+  detalles, proximo, siguientes,
 } from "./actualizar.mjs";
 
 const j = (fase, nuestro, suyo, extra = {}) => ({ fecha: "2026-01-01", rival: "X", local: true, nuestro, suyo, fase, ...extra });
@@ -107,4 +108,12 @@ test("NBA Cup: campeón, subcampeón, avanzó y eliminado", () => {
   assert.equal(resumenNbaCup([...grupo, j("Cuartos de final", 100, 90)]), "Cuartos de final: avanzó (grupo 2-1)");
   assert.equal(resumenNbaCup([...grupo, j("Semifinales", 90, 100)]), "Semifinales (grupo 2-1)");
   assert.equal(resumenNbaCup(grupo), "Fase de grupos: 2-1");
+});
+
+test("detalles sin vacíos y próximos juegos ordenados y validados", () => {
+  assert.deepEqual(detalles({ GF: 3, GC: 0, X: "", Y: undefined }), { GF: "3", GC: "0" });
+  const p = (f) => proximo(f, "Rival", true, "Liga", "Estadio", false);
+  assert.equal(p("mañana"), null);
+  assert.equal(p("2026-12-20T20:00:00Z").fecha, "2026-12-20T20:00:00.000Z");
+  assert.deepEqual(siguientes([p("2027-01-02T00:00:00Z"), null, p("2026-12-20T00:00:00Z")]).map((x) => x.fecha.slice(0, 10)), ["2026-12-20", "2027-01-02"]);
 });

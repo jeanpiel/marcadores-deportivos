@@ -21,12 +21,11 @@ function el(etiqueta, texto, clase) {
 // En un empate decidido por penaltis o prórroga, `gano` dice quién pasó.
 const letra = (j) => (j.nuestro > j.suyo || j.gano === true ? "G" : j.nuestro < j.suyo || j.gano === false ? "P" : "E");
 
-async function datos(id) {
-  if (!cache[id]) {
-    const r = await fetch(`datos/${id}.json`);
+function datos(id) {
+  cache[id] ??= fetch(`datos/${id}.json`).then((r) => {
     if (!r.ok) throw new Error(`No se pudieron cargar los datos (${r.status})`);
-    cache[id] = await r.json();
-  }
+    return r.json();
+  }).catch((e) => { delete cache[id]; throw e; });
   return cache[id];
 }
 
@@ -34,10 +33,11 @@ const COLUMNAS = { pos: "#", equipo: "Equipo", pj: "PJ", g: "G", e: "E", p: "P",
 
 function tabla(t) {
   const cols = ["pos", "equipo", "pj", "g", ...(t.filas.some((f) => "e" in f) ? ["e"] : []), "p", ...(t.filas.some((f) => "pts" in f) ? ["pts"] : [])];
+  const extra = [...new Set(t.filas.flatMap((f) => Object.keys(f.d ?? {})))];
   const tb = el("table");
   const cabecera = el("tr");
-  for (const c of cols) {
-    const th = el("th", COLUMNAS[c]);
+  for (const c of [...cols, ...extra]) {
+    const th = el("th", COLUMNAS[c] ?? c, extra.includes(c) ? "det" : "");
     th.scope = "col";
     cabecera.append(th);
   }
@@ -50,9 +50,20 @@ function tabla(t) {
       if (c === "equipo") celda.scope = "row";
       tr.append(celda);
     }
+    for (const c of extra) tr.append(el("td", f.d?.[c] ?? "–", "det"));
     tb.tBodies[0].append(tr);
   }
-  return tb;
+  const caja = el("div", undefined, "marco"); // con detalles la tabla puede ser más ancha que la pantalla
+  caja.append(tb);
+  if (!extra.length) return caja;
+  const casilla = el("input");
+  casilla.type = "checkbox";
+  casilla.onchange = () => tb.classList.toggle("con-detalles", casilla.checked);
+  const rotulo = el("label", undefined, "ver");
+  rotulo.append(casilla, " Ver detalles");
+  const todo = el("div");
+  todo.append(rotulo, caja);
+  return todo;
 }
 
 function listaJuegos(juegos) {
@@ -89,6 +100,28 @@ function pintar(d, temporada) {
   $("competiciones").replaceChildren(...comps.map((c, i) => seccion(c, i === 0)));
 }
 
+const hora = new Intl.DateTimeFormat("es-DO", { weekday: "long", day: "numeric", month: "long", hour: "numeric", minute: "2-digit", timeZone: "America/Santo_Domingo" });
+const soloDia = new Intl.DateTimeFormat("es-DO", { weekday: "long", day: "numeric", month: "long", timeZone: "America/Santo_Domingo" });
+
+async function tarjeta(eq) {
+  const art = el("article", undefined, "sigue");
+  art.style.setProperty("--color", eq.color);
+  art.append(el("h2", eq.corto));
+  try {
+    // un juego que empezó hace menos de 4 horas todavía es "el de ahora"
+    const p = (await datos(eq.id)).proximos?.find((x) => Date.parse(x.fecha) > Date.now() - 4 * 36e5);
+    if (!p) art.append(el("p", "Sin juego programado"));
+    else art.append(
+      el("p", `${p.local ? "vs" : "en"} ${p.rival}`, "contra"),
+      el("p", p.sinHora ? `${soloDia.format(new Date(p.fecha))} · hora por confirmar` : hora.format(new Date(p.fecha)), "cuando"),
+      el("p", [p.competicion, p.sede].filter(Boolean).join(" · "), "donde"),
+    );
+  } catch (e) {
+    art.append(el("p", e.message));
+  }
+  return art;
+}
+
 async function elegir(eq) {
   actual = eq.id;
   for (const b of $("pestanas").children) b.setAttribute("aria-pressed", String(b.dataset.id === eq.id));
@@ -120,4 +153,5 @@ document.addEventListener("DOMContentLoaded", () => {
     return b;
   }));
   elegir(EQUIPOS[0]);
+  Promise.all(EQUIPOS.map(tarjeta)).then((t) => $("siguientes").replaceChildren(...t));
 });
