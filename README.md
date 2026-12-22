@@ -9,9 +9,13 @@ Philadelphia 76ers, en cada competición donde juegan, desde la temporada 2011-1
 | Barça | LaLiga, Champions League, Copa del Rey, Supercopa de España, Supercopa de Europa, Mundial de Clubes, Europa League |
 | 76ers | Temporada regular (Este), NBA Cup, Play-In, Playoffs |
 
+- En «Elegir equipos» se marca cualquiera de los de LIDOM, LaLiga y la NBA (`datos/equipos.json`); la elección se guarda en el
+  navegador. Los tres de la tabla tienen historial desde 2011-12; los demás, la temporada actual y la anterior
+  (`--todo` baja el resto).
 - `scripts/actualizar.mjs` (Node 20+, sin dependencias) descarga juegos, tablas y rondas de ESPN (NBA y fútbol) y de
   statsapi.mlb.com (LIDOM y Serie del Caribe), y escribe `datos/*.json`. Ninguna fuente pide clave.
-- `.github/workflows/actualizar.yml` lo corre cada día a las 10:23 UTC (rehace la temporada actual y la anterior) y hace
+- `.github/workflows/actualizar.yml` lo corre cada hora, en el minuto 23 (rehace la temporada actual en las competiciones donde juega cada equipo; la anterior
+  y el resto de competiciones, una vez al día) y hace
   commit de `datos/`; Vercel redespliega. Si falla un equipo, se conservan sus datos anteriores y se guardan los demás.
 - Arriba sale el próximo juego de cada equipo (hora de RD) y cada tabla tiene «Ver detalles» con estadísticas del deporte.
 - La página solo lee sus propios JSON y pinta con `textContent`; las cabeceras de seguridad están en `vercel.json`.

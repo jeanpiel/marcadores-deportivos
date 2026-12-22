@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Marcadores: Escogido, Barça y 76ers</title>
+  <title>Marcadores</title>
   <link rel="stylesheet" href="estilos.css">
   <script src="app.js" defer></script>
 </head>
@@ -11,13 +11,14 @@
   <header>
     <h1>Marcadores</h1>
     <p id="actualizado"></p>
+    <details id="elegir"><summary>Elegir equipos</summary><div id="lista"></div></details>
     <section id="siguientes" aria-label="Próximos juegos"></section>
     <nav id="pestanas" aria-label="Equipo"></nav>
     <label>Temporada <select id="temporada"></select></label>
   </header>
   <main id="competiciones" aria-live="polite"></main>
   <footer>
-    <p>Se actualiza solo cada día. Datos de
+    <p>Se actualiza solo cada hora. Datos de
       <a href="https://www.espn.com/" target="_blank" rel="noopener noreferrer">ESPN</a> y
       <a href="https://www.mlb.com/" target="_blank" rel="noopener noreferrer">MLB Stats</a>; no es una fuente oficial.</p>
   </footer>

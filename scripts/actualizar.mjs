@@ -9,7 +9,6 @@ import { pathToFileURL } from "node:url";
 const ANIOS = 15;
 const MLB = "https://statsapi.mlb.com/api/v1";
 const ESPN = "https://site.api.espn.com/apis";
-const ESCOGIDO = 671, BARCA = 83, SIXERS = 20;
 const RD_SERIE_DEL_CARIBE = 1191; // la selección que juega la Serie es el campeón de la LIDOM
 
 // ---------------------------------------------------------------------------
@@ -182,10 +181,20 @@ export function resumenNbaCup(copa) {
 // Descarga
 // ---------------------------------------------------------------------------
 
+const pedidos = new Map(); // las tablas de una liga son las mismas para todos sus equipos: una sola descarga
+
 async function json(url) {
-  const r = await fetch(url, { headers: { "user-agent": "marcadores-deportivos" } });
-  if (!r.ok) throw new Error(`${r.status} en ${url}`);
-  return r.json();
+  if (!pedidos.has(url)) pedidos.set(url, pedir(url));
+  return pedidos.get(url);
+}
+
+// ESPN responde 403 o 429 cuando recibe muchas peticiones seguidas: se espera y se reintenta.
+async function pedir(url, esperas = [10_000]) {
+  const r = await fetch(url, { headers: { "user-agent": "marcadores-deportivos" }, signal: AbortSignal.timeout(30_000) });
+  if (r.ok) return r.json();
+  if (![403, 429].includes(r.status) || !esperas.length) throw new Error(`${r.status} en ${url}`);
+  await new Promise((listo) => setTimeout(listo, esperas[0]));
+  return pedir(url, esperas.slice(1));
 }
 
 // Una competición opcional que falla no tumba el resto: se conserva lo anterior (o se omite).
@@ -240,14 +249,14 @@ const COMPETICIONES_BARCA = [
   { id: "europa", nombre: "Europa League", liga: "uefa.europa", tipo: "copa", tabla: true },
 ];
 
-async function compFutbol(c, inicio) {
-  const ev = await eventos(`soccer/${c.liga}`, BARCA, inicio, null);
+async function compFutbol(c, inicio, id) {
+  const ev = await eventos(`soccer/${c.liga}`, id, inicio, null);
   const fase = (x) => (c.tipo === "liga" ? "" : c.finalUnica ? traducirRonda(x.nota, true) : traducirRonda(x.ronda));
   const asc = ev.map((x) => juego(x.fecha, x.rival, x.local, x.nuestro, x.suyo, fase(x), x.gano)).filter(Boolean);
   if (!asc.length) return null;
   let tabla = null;
   if (c.tabla) {
-    const bajar = () => json(`${ESPN}/v2/sports/soccer/${c.liga}/standings?season=${inicio}`).then((j) => tablaEspn(j, BARCA));
+    const bajar = () => json(`${ESPN}/v2/sports/soccer/${c.liga}/standings?season=${inicio}`).then((j) => tablaEspn(j, id));
     tabla = c.requerido ? await bajar() : await bajar().catch(() => null);
     if (tabla) tabla.grupo = etiquetaGrupo(tabla.grupo);
   }
@@ -265,10 +274,19 @@ async function compFutbol(c, inicio) {
   return competicion(c.id, c.nombre, c.tipo, asc, resumen, tabla);
 }
 
-async function barca(inicio, previo) {
+// ESPN bloquea si recibe demasiadas peticiones: cada hora solo se pregunta donde el equipo ya juega.
+export function aConsultar(todas, previo, completa) {
+  if (completa || !previo) return todas;
+  return todas.filter((c) => c.requerido || previo.competiciones.some((p) => p.id === c.id));
+}
+
+// La corrida de las 10 UTC (y --todo) lo consulta todo, para descubrir competiciones nuevas.
+const completa = () => new Date().getUTCHours() === 10 || process.argv.includes("--todo");
+
+async function barca(inicio, previo, id) {
   const comps = [];
-  for (const c of COMPETICIONES_BARCA) {
-    const comp = await protegido(c.id, previo, c.requerido, () => compFutbol(c, inicio));
+  for (const c of aConsultar(COMPETICIONES_BARCA, previo, completa())) {
+    const comp = await protegido(c.id, previo, c.requerido, () => compFutbol(c, inicio, id));
     if (comp) comps.push(comp);
   }
   return comps;
@@ -277,16 +295,16 @@ async function barca(inicio, previo) {
 const COPA_NBA = /in-season tournament|nba cup/i;
 const esCopaEliminatoria = (n) => COPA_NBA.test(n) && !/group play/i.test(n); // no cuentan en la regular
 
-async function sixers(inicio, previo) {
+async function sixers(inicio, previo, id) {
   const y = inicio + 1; // ESPN numera la NBA por el año en que termina
-  const ev = (tipo) => eventos("basketball/nba", SIXERS, y, tipo);
+  const ev = (tipo) => eventos("basketball/nba", id, y, tipo);
   const aJuego = (x, fase) => juego(x.fecha, x.rival, x.local, x.nuestro, x.suyo, fase, x.gano);
   const todo = await ev(2);
   const comps = [];
 
   const reg = todo.filter((x) => !esCopaEliminatoria(x.nota)).map((x) => aJuego(x, "")).filter(Boolean);
   const tablaVieja = previo?.competiciones?.find((c) => c.id === "regular")?.tabla ?? null;
-  const tabla = await json(`${ESPN}/v2/sports/basketball/nba/standings?season=${y}`).then((j) => tablaEspn(j, SIXERS, { nba: true }))
+  const tabla = await json(`${ESPN}/v2/sports/basketball/nba/standings?season=${y}`).then((j) => tablaEspn(j, id, { nba: true }))
     .catch(() => tablaVieja);
   const conf = tabla && /east/i.test(tabla.grupo) ? "Este" : "Oeste";
   if (tabla) tabla.grupo = conf;
@@ -297,13 +315,16 @@ async function sixers(inicio, previo) {
     comps.push(competicion("copa", "NBA Cup", "copa", copa, resumenNbaCup(copa)));
   }
 
-  const playIn = await protegido("playin", previo, false, async () => {
+  // Play-In y playoffs solo existen de abril a junio: fuera de esos meses se conserva lo guardado.
+  const post = completa() || !previo || (mes >= 4 && mes <= 6);
+  const guardada = (cid) => previo?.competiciones?.find((c) => c.id === cid) ?? null;
+  const playIn = !post ? guardada("playin") : await protegido("playin", previo, false, async () => {
     const asc = (await ev(5)).map((x) => aJuego(x, "Play-In")).filter(Boolean);
     return asc.length ? competicion("playin", "Play-In", "copa", asc, ganado(asc.at(-1)) ? "Clasificó a playoffs" : "Eliminado en el Play-In") : null;
   });
   if (playIn) comps.push(playIn);
 
-  const playoffs = await protegido("playoffs", previo, false, async () => {
+  const playoffs = !post ? guardada("playoffs") : await protegido("playoffs", previo, false, async () => {
     const asc = (await ev(3)).map((x) => aJuego(x, rondaNba(x.nota) || traducirRonda(x.ronda))).filter(Boolean);
     return asc.length ? competicion("playoffs", "Playoffs", "copa", asc, resumenPlayoffs(asc)) : null;
   });
@@ -351,13 +372,13 @@ const record = (t, tipo) => {
 
 // ---- próximos juegos ----
 
-async function proximosEscogido() {
+async function proximosEscogido(_inicio, id) {
   const dia = (ms) => new Date(Date.now() + ms).toISOString().slice(0, 10);
-  const d = await json(`${MLB}/schedule?sportId=17&teamId=${ESCOGIDO}&startDate=${dia(-864e5)}&endDate=${dia(90 * 864e5)}&hydrate=venue`);
+  const d = await json(`${MLB}/schedule?sportId=17&teamId=${id}&startDate=${dia(-864e5)}&endDate=${dia(90 * 864e5)}&hydrate=venue`);
   return siguientes((d.dates ?? []).flatMap((x) => x.games)
     .filter((g) => g.status?.abstractGameState !== "Final" && !/postponed|cancel/i.test(g.status?.detailedState ?? ""))
     .map((g) => {
-      const local = g.teams.home.team.id === ESCOGIDO;
+      const local = g.teams.home.team.id === id;
       const comp = { W: "Serie final", L: "Round Robin" }[g.gameType] ?? "LIDOM";
       return proximo(g.gameDate, (local ? g.teams.away : g.teams.home).team.name, local, comp, g.venue?.name, g.status.startTimeTBD);
     }));
@@ -376,24 +397,25 @@ async function proximosEspn(url, id, competicion) {
   });
 }
 
-async function proximosBarca() {
-  const listas = await Promise.all(COMPETICIONES_BARCA.map((c) =>
-    proximosEspn(`${ESPN}/site/v2/sports/soccer/${c.liga}/teams/${BARCA}/schedule?fixture=true`, BARCA, c.nombre)));
+async function proximosBarca(_inicio, id, actual) {
+  const listas = await Promise.all(aConsultar(COMPETICIONES_BARCA, actual, completa()).map((c) =>
+    proximosEspn(`${ESPN}/site/v2/sports/soccer/${c.liga}/teams/${id}/schedule?fixture=true`, id, c.nombre)));
   return siguientes(listas.flat());
 }
 
-async function proximosSixers(inicio) {
-  const listas = await Promise.all([[2, "NBA"], [5, "Play-In"], [3, "Playoffs"]].map(([tipo, nombre]) =>
-    proximosEspn(`${ESPN}/site/v2/sports/basketball/nba/teams/${SIXERS}/schedule?season=${inicio + 1}&seasontype=${tipo}`, SIXERS, nombre)));
+async function proximosSixers(inicio, id) {
+  const fases = completa() || (mes >= 4 && mes <= 6) ? [[2, "NBA"], [5, "Play-In"], [3, "Playoffs"]] : [[2, "NBA"]];
+  const listas = await Promise.all(fases.map(([tipo, nombre]) =>
+    proximosEspn(`${ESPN}/site/v2/sports/basketball/nba/teams/${id}/schedule?season=${inicio + 1}&seasontype=${tipo}`, id, nombre)));
   const ayer = new Date(Date.now() - 864e5).toISOString();
   return siguientes(listas.flat().filter((p) => p && p.fecha > ayer));
 }
 
-async function escogido(inicio, previo) {
-  const d = await json(`${MLB}/schedule?sportId=17&teamId=${ESCOGIDO}&season=${inicio}&gameType=R,D,F,L,W`);
+async function escogido(inicio, previo, id) {
+  const d = await json(`${MLB}/schedule?sportId=17&teamId=${id}&season=${inicio}&gameType=R,D,F,L,W`);
   const fin = finalizados(d);
   const por = (tipo, fase) => fin.filter((g) => g.gameType === tipo).map((g) => {
-    const local = g.teams.home.team.id === ESCOGIDO;
+    const local = g.teams.home.team.id === id;
     const [yo, otro] = local ? [g.teams.home, g.teams.away] : [g.teams.away, g.teams.home];
     return juego(g.officialDate, otro.team.name, local, yo.score, otro.score, fase);
   }).filter(Boolean).sort(porFecha);
@@ -406,7 +428,7 @@ async function escogido(inicio, previo) {
     pos: num(t.leagueRank) ?? 0, equipo: limpiar(t.team.name), pj: t.wins + t.losses, g: t.wins, p: t.losses,
     d: detalles({ PCT: t.winningPercentage, JD: t.gamesBack, Racha: t.streak?.streakCode,
       Local: record(t, "home"), Visita: record(t, "away"), "Últ. 10": record(t, "lastTen"), CF: t.runsScored, CC: t.runsAllowed }),
-    ...(t.team.id === ESCOGIDO ? { yo: true } : {}),
+    ...(t.team.id === id ? { yo: true } : {}),
   })));
   const tabla = filas.length ? { grupo: "", filas } : null;
   comps.push(competicion("lidom", "LIDOM, temporada regular", "liga", regular, tabla ? posicionTexto(tabla) : "", tabla));
@@ -415,7 +437,7 @@ async function escogido(inicio, previo) {
   if (rr.length) {
     comps.push(await protegido("roundrobin", previo, false, async () => {
       const liga = finalizados(await json(`${MLB}/schedule?sportId=17&leagueId=131&season=${inicio}&gameType=L`));
-      const t = tablaDesdeJuegos(liga.map(partidoMlb), ESCOGIDO, nombresMlb(liga));
+      const t = tablaDesdeJuegos(liga.map(partidoMlb), id, nombresMlb(liga));
       return competicion("roundrobin", "LIDOM, Round Robin", "liga", rr, posicionTexto({ filas: t }), { grupo: "", filas: t });
     }) ?? competicion("roundrobin", "LIDOM, Round Robin", "liga", rr, ""));
   }
@@ -439,42 +461,96 @@ const hoy = new Date();
 const anio = hoy.getUTCFullYear();
 const mes = hoy.getUTCMonth() + 1;
 
-const EQUIPOS = [
-  { id: "escogido", nombre: "Leones del Escogido", liga: "LIDOM", inicio: mes >= 9 ? anio : anio - 1, construir: escogido, proximos: proximosEscogido },
-  { id: "barcelona", nombre: "FC Barcelona", liga: "LaLiga", inicio: mes >= 7 ? anio : anio - 1, construir: barca, proximos: proximosBarca },
-  { id: "sixers", nombre: "Philadelphia 76ers", liga: "NBA", inicio: mes >= 9 ? anio : anio - 1, construir: sixers, proximos: proximosSixers },
-];
+// Los tres de siempre conservan su nombre de archivo y su color; el resto sale de cada liga.
+const FIJOS = { "lidom-671": ["escogido", "#c8102e"], "laliga-83": ["barcelona", "#a50044"], "nba-20": ["sixers", "#006bb6"] };
+
+// El color va de fondo con texto blanco: si falta, no es un hexadecimal o es muy claro, se usa gris.
+function colorLegible(hex) {
+  if (!/^[0-9a-f]{6}$/i.test(hex ?? "")) return "#555555";
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  return 0.299 * r + 0.587 * g + 0.114 * b > 150 ? "#555555" : `#${hex.toLowerCase()}`;
+}
+
+export function catalogo(lidom, laliga, nba) {
+  return [["lidom", "LIDOM", lidom], ["laliga", "LaLiga", laliga], ["nba", "NBA", nba]].flatMap(([clave, liga, equipos]) =>
+    equipos.map((e) => {
+      const fijo = FIJOS[`${clave}-${e.id}`];
+      return { id: fijo?.[0] ?? `${clave}-${Number(e.id)}`, ref: Number(e.id), nombre: limpiar(e.nombre), corto: limpiar(e.corto),
+        liga, color: fijo?.[1] ?? colorLegible(e.color) };
+    }));
+}
+
+async function equiposEspn(ruta) {
+  const d = await json(`${ESPN}/site/v2/sports/${ruta}/teams`);
+  return d.sports[0].leagues[0].teams.map(({ team: t }) => ({ id: t.id, nombre: t.displayName, corto: t.shortDisplayName, color: t.color }));
+}
+
+async function descargarCatalogo() {
+  const temporada = mes >= 9 ? anio : anio - 1;
+  const mlb = await json(`${MLB}/teams?sportId=17&leagueIds=131&season=${temporada}`);
+  const lidom = mlb.teams.map((t) => ({ id: t.id, nombre: t.name, corto: t.id === 671 ? "Escogido" : t.shortName }));
+  const [laliga, nba] = await Promise.all([equiposEspn("soccer/esp.1"), equiposEspn("basketball/nba")]);
+  if (!lidom.length || !laliga.length || !nba.length) throw new Error("una liga llegó sin equipos");
+  return catalogo(lidom, laliga, nba);
+}
+
+const LIGAS = {
+  LIDOM: { mesInicio: 9, construir: escogido, proximos: proximosEscogido },
+  LaLiga: { mesInicio: 7, construir: barca, proximos: proximosBarca },
+  NBA: { mesInicio: 9, construir: sixers, proximos: proximosSixers },
+};
+
+// Cada hora solo la temporada en curso; la anterior (correcciones tardías) una vez al día, en la corrida de las 10 UTC.
+// Los equipos que no son de siempre arrancan con dos temporadas, no con todo el historial (--todo lo baja).
+export function desdeCual(inicio, { hayPrevio, fijo, todo, hora }) {
+  if (todo || (!hayPrevio && fijo)) return inicio - ANIOS;
+  return !hayPrevio || hora === 10 ? inicio - 1 : inicio;
+}
+
+async function actualizar(eq, todo) {
+  const liga = LIGAS[eq.liga];
+  const inicio = mes >= liga.mesInicio ? anio : anio - 1;
+  const archivo = `datos/${eq.id}.json`;
+  let previo = null;
+  try { previo = JSON.parse(await readFile(archivo, "utf8")); } catch { /* primera vez */ }
+  const temporadas = { ...(previo?.temporadas ?? {}) };
+  const formatoViejo = Object.values(temporadas).some((t) => Array.isArray(t));
+  const fijo = Object.values(FIJOS).some(([id]) => id === eq.id);
+  const desde = desdeCual(inicio, { hayPrevio: !!previo && !formatoViejo, fijo, todo: todo || formatoViejo, hora: hoy.getUTCHours() });
+  if (formatoViejo) for (const t of Object.keys(temporadas)) delete temporadas[t];
+  for (let i = desde; i <= inicio; i++) {
+    try {
+      const competiciones = await liga.construir(i, temporadas[etiqueta(i)], eq.ref);
+      if (competiciones.some((c) => c.juegos.length)) temporadas[etiqueta(i)] = { competiciones };
+    } catch (e) {
+      // un fallo no tumba al resto ni pisa datos buenos: se conserva lo que había y el proceso termina con error
+      console.error(`${eq.id} ${etiqueta(i)}: ${e.message}`);
+      process.exitCode = 1;
+    }
+  }
+  for (const t of Object.keys(temporadas)) if (Number(t.slice(0, 4)) < inicio - ANIOS) delete temporadas[t];
+  let proximos = previo?.proximos ?? [];
+  try { proximos = await liga.proximos(inicio, eq.ref, temporadas[etiqueta(inicio)]); } catch (e) { console.error(`${eq.id} próximos: ${e.message}`); process.exitCode = 1; }
+  const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), proximos, temporadas };
+  await writeFile(`${archivo}.tmp`, JSON.stringify(salida));
+  await rename(`${archivo}.tmp`, archivo);
+  console.log(eq.id, Object.keys(temporadas).length, "temporadas");
+}
 
 async function main() {
   const todo = process.argv.includes("--todo");
   await mkdir("datos", { recursive: true });
-  for (const eq of EQUIPOS) {
-    const archivo = `datos/${eq.id}.json`;
-    let previo = null;
-    try { previo = JSON.parse(await readFile(archivo, "utf8")); } catch { /* primera vez */ }
-    const temporadas = { ...(previo?.temporadas ?? {}) };
-    const formatoViejo = Object.values(temporadas).some((t) => Array.isArray(t));
-    // A diario se rehacen la temporada en curso y la anterior (correcciones tardías, cambio de año de la fuente).
-    const desde = todo || !previo || formatoViejo ? eq.inicio - ANIOS : eq.inicio - 1;
-    if (formatoViejo) for (const t of Object.keys(temporadas)) delete temporadas[t];
-    for (let i = desde; i <= eq.inicio; i++) {
-      try {
-        const competiciones = await eq.construir(i, temporadas[etiqueta(i)]);
-        if (competiciones.some((c) => c.juegos.length)) temporadas[etiqueta(i)] = { competiciones };
-      } catch (e) {
-        // un fallo no tumba al resto ni pisa datos buenos: se conserva lo que había y el proceso termina con error
-        console.error(`${eq.id} ${etiqueta(i)}: ${e.message}`);
-        process.exitCode = 1;
-      }
-    }
-    for (const t of Object.keys(temporadas)) if (Number(t.slice(0, 4)) < eq.inicio - ANIOS) delete temporadas[t];
-    let proximos = previo?.proximos ?? [];
-    try { proximos = await eq.proximos(eq.inicio); } catch (e) { console.error(`${eq.id} próximos: ${e.message}`); process.exitCode = 1; }
-    const salida = { equipo: eq.nombre, liga: eq.liga, actualizado: hoy.toISOString().slice(0, 10), proximos, temporadas };
-    await writeFile(`${archivo}.tmp`, JSON.stringify(salida));
-    await rename(`${archivo}.tmp`, archivo);
-    console.log(eq.id, Object.keys(temporadas).length, "temporadas");
+  let equipos;
+  try {
+    equipos = await descargarCatalogo();
+    await writeFile("datos/equipos.json", JSON.stringify(equipos));
+  } catch (e) {
+    console.error(`equipos: ${e.message} (se usa la lista anterior)`);
+    process.exitCode = 1;
+    equipos = JSON.parse(await readFile("datos/equipos.json", "utf8"));
   }
+  // De 3 en 3: con más, ESPN empieza a rechazar.
+  for (let i = 0; i < equipos.length; i += 3) await Promise.all(equipos.slice(i, i + 3).map((eq) => actualizar(eq, todo)));
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) await main();

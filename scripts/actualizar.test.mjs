@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  catalogo, desdeCual, aConsultar,
   etiqueta, etiquetaGrupo, faseCopaNba, ganado, juego, numerar, posicionTexto, resumenCopa, resumenFinal,
   resumenNbaCup, resumenPlayoffs, rondaNba, tablaDesdeJuegos, tablaEspn, traducirRonda,
   detalles, proximo, siguientes,
@@ -116,4 +117,30 @@ test("detalles sin vacíos y próximos juegos ordenados y validados", () => {
   assert.equal(p("mañana"), null);
   assert.equal(p("2026-12-20T20:00:00Z").fecha, "2026-12-20T20:00:00.000Z");
   assert.deepEqual(siguientes([p("2027-01-02T00:00:00Z"), null, p("2026-12-20T00:00:00Z")]).map((x) => x.fecha.slice(0, 10)), ["2026-12-20", "2027-01-02"]);
+});
+
+test("catálogo de equipos: conserva los tres archivos de siempre y descarta colores ilegibles", () => {
+  const lista = catalogo(
+    [{ id: "671", nombre: "Leones del Escogido", corto: "Escogido" }, { id: "672", nombre: "Tigres del Licey", corto: "Licey" }],
+    [{ id: "83", nombre: "Barcelona", corto: "Barça", color: "990000" }, { id: "86", nombre: "Real Madrid", corto: "Real Madrid", color: "ffffff" }],
+    [{ id: "20", nombre: "Philadelphia 76ers", corto: "76ers", color: "x;}" }]);
+  assert.deepEqual(lista.map((e) => e.id), ["escogido", "lidom-672", "barcelona", "laliga-86", "sixers"]);
+  assert.deepEqual(lista.map((e) => e.color), ["#c8102e", "#555555", "#a50044", "#555555", "#006bb6"]);
+});
+
+test("qué temporadas rehacer: cada hora solo la actual, una vez al día también la anterior", () => {
+  assert.equal(desdeCual(2026, { hayPrevio: true, hora: 15 }), 2026);
+  assert.equal(desdeCual(2026, { hayPrevio: true, hora: 10 }), 2025);
+  assert.equal(desdeCual(2026, { hayPrevio: false, fijo: true, hora: 15 }), 2011);
+  assert.equal(desdeCual(2026, { hayPrevio: false, fijo: false, hora: 15 }), 2025);
+  assert.equal(desdeCual(2026, { hayPrevio: true, todo: true, hora: 15 }), 2011);
+});
+
+test("cada hora solo se consultan las competiciones donde el equipo ya juega", () => {
+  const todas = [{ id: "laliga", requerido: true }, { id: "champions" }, { id: "copa" }];
+  const previo = { competiciones: [{ id: "laliga" }, { id: "copa" }] };
+  const ids = (p, completa) => aConsultar(todas, p, completa).map((c) => c.id);
+  assert.deepEqual(ids(previo, false), ["laliga", "copa"]);
+  assert.deepEqual(ids(previo, true), ["laliga", "champions", "copa"]); // la corrida diaria descubre las nuevas
+  assert.deepEqual(ids(undefined, false), ["laliga", "champions", "copa"]);
 });

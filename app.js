@@ -1,10 +1,17 @@
 "use strict";
 
-const EQUIPOS = [
-  { id: "escogido", corto: "Escogido", color: "#c8102e" },
-  { id: "barcelona", corto: "Barça", color: "#a50044" },
-  { id: "sixers", corto: "76ers", color: "#006bb6" },
-];
+const DE_SIEMPRE = ["escogido", "barcelona", "sixers"]; // lo que ve quien todavía no ha elegido
+const GUARDADO = "equipos";
+
+// La elección se queda en este navegador. Sin almacenamiento (modo privado) se usa la de siempre.
+function leerElegidos() {
+  try {
+    const x = JSON.parse(localStorage.getItem(GUARDADO));
+    if (Array.isArray(x)) return x;
+  } catch { /* sin permiso o dato roto */ }
+  return DE_SIEMPRE;
+}
+let elegidos = [];
 
 const cache = {};
 let actual = ""; // equipo elegido: una respuesta tardía de otro equipo no debe pintarse
@@ -144,14 +151,57 @@ async function elegir(eq) {
   }
 }
 
-document.addEventListener("DOMContentLoaded", () => {
-  $("pestanas").append(...EQUIPOS.map((eq) => {
+function vaciar(mensaje) {
+  actual = "";
+  $("temporada").replaceChildren();
+  $("temporada").onchange = null;
+  $("actualizado").textContent = "";
+  $("competiciones").replaceChildren(el("p", mensaje));
+}
+
+let turno = 0; // una tanda de tarjetas vieja no pisa a la nueva
+
+function mostrar(equipos) {
+  const vistos = equipos.filter((e) => elegidos.includes(e.id));
+  $("pestanas").replaceChildren(...vistos.map((eq) => {
     const b = el("button", eq.corto);
     b.type = "button";
     b.dataset.id = eq.id;
     b.onclick = () => elegir(eq);
     return b;
   }));
-  elegir(EQUIPOS[0]);
-  Promise.all(EQUIPOS.map(tarjeta)).then((t) => $("siguientes").replaceChildren(...t));
+  const mio = ++turno;
+  Promise.all(vistos.map(tarjeta)).then((t) => { if (mio === turno) $("siguientes").replaceChildren(...t); });
+  const sigue = vistos.find((e) => e.id === actual) ?? vistos[0];
+  if (sigue) elegir(sigue);
+  else vaciar("Elige al menos un equipo.");
+}
+
+function selector(equipos) {
+  for (const liga of new Set(equipos.map((e) => e.liga))) {
+    const grupo = el("fieldset");
+    grupo.append(el("legend", liga));
+    for (const eq of equipos.filter((e) => e.liga === liga).sort((a, b) => a.corto.localeCompare(b.corto, "es"))) {
+      const casilla = el("input");
+      casilla.type = "checkbox";
+      casilla.checked = elegidos.includes(eq.id);
+      casilla.onchange = () => {
+        elegidos = casilla.checked ? [...elegidos, eq.id] : elegidos.filter((id) => id !== eq.id);
+        try { localStorage.setItem(GUARDADO, JSON.stringify(elegidos)); } catch { /* se pierde al cerrar */ }
+        mostrar(equipos);
+      };
+      const rotulo = el("label");
+      rotulo.append(casilla, ` ${eq.corto}`);
+      grupo.append(rotulo);
+    }
+    $("lista").append(grupo);
+  }
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  datos("equipos").then((equipos) => {
+    elegidos = leerElegidos();
+    selector(equipos);
+    mostrar(equipos);
+  }).catch((e) => vaciar(e.message));
 });
