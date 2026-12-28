@@ -4,7 +4,7 @@ import test from "node:test";
 import {
   catalogo, desdeCual, aConsultar,
   etiqueta, etiquetaGrupo, faseCopaNba, ganado, juego, numerar, posicionTexto, resumenCopa, resumenFinal,
-  resumenNbaCup, resumenPlayoffs, rondaNba, tablaDesdeJuegos, tablaEspn, traducirRonda,
+  resumenNbaCup, resumenPlayoffs, resumenSerie, rondaNba, tablaDesdeJuegos, tablaEspn, traducirRonda,
   detalles, proximo, siguientes,
 } from "./actualizar.mjs";
 
@@ -100,6 +100,18 @@ test("NBA: rondas, copa y playoffs", () => {
   assert.equal(resumenPlayoffs([...serie("Primera ronda", 4, 1), ...serie("Semifinales de conferencia", 2, 4)]), "Eliminado en semifinales de conferencia");
   assert.equal(resumenPlayoffs([...serie("Final de conferencia", 4, 0), ...serie("Finales de la NBA", 4, 2)]), "Campeón");
   assert.equal(resumenPlayoffs([...serie("Finales de la NBA", 1, 4)]), "Finalista");
+  // con la serie en curso nadie ha ganado ni perdido todavía
+  assert.equal(resumenPlayoffs(serie("Primera ronda", 1, 0)), "Primera ronda: va 1-0");
+  assert.equal(resumenPlayoffs(serie("Primera ronda", 0, 3)), "Primera ronda: va 0-3");
+  assert.equal(resumenPlayoffs(serie("Finales de la NBA", 3, 2)), "Finales de la NBA: va 3-2");
+});
+
+test("serie: se decide al llegar a la mayoría de sus juegos", () => {
+  const serie = (g, p) => [...Array(g).fill(0).map(() => j("", 5, 1)), ...Array(p).fill(0).map(() => j("", 1, 5))];
+  assert.equal(resumenSerie(serie(1, 0), 7, "Campeón", "Subcampeón"), "va 1-0");
+  assert.equal(resumenSerie(serie(4, 3), 7, "Campeón", "Subcampeón"), "Campeón");
+  assert.equal(resumenSerie(serie(4, 3), 9, "Campeón", "Subcampeón"), "va 4-3"); // la final de LIDOM fue a 9 varios años
+  assert.equal(resumenSerie(serie(4, 5), 9, "Campeón", "Subcampeón"), "Subcampeón");
 });
 
 test("NBA Cup: campeón, subcampeón, avanzó y eliminado", () => {

@@ -155,16 +155,22 @@ export function faseCopaNba(titular) {
   return /championship/i.test(t) ? "Final" : traducirRonda(t.split(" - ")[1] ?? "");
 }
 
+// Una serie se decide al llegar a la mayoría de sus juegos; antes solo se dice cómo va.
+export function resumenSerie(serie, juegos, gana, pierde) {
+  const g = serie.filter(ganado).length, p = serie.length - g, meta = Math.floor(juegos / 2) + 1;
+  return g >= meta ? gana : p >= meta ? pierde : `va ${g}-${p}`;
+}
+
 const ORDEN_PLAYOFFS = ["Primera ronda", "Semifinales de conferencia", "Final de conferencia", "Finales de la NBA"];
 
 export function resumenPlayoffs(asc) {
   const llego = Math.max(...asc.map((j) => ORDEN_PLAYOFFS.indexOf(j.fase)));
   if (llego < 0) return "";
   const ronda = ORDEN_PLAYOFFS[llego];
-  const serie = asc.filter((j) => j.fase === ronda);
-  const g = serie.filter(ganado).length, p = serie.length - g;
-  if (ronda === "Finales de la NBA") return g > p ? "Campeón" : "Finalista";
-  return g > p ? `${ronda}: avanzó` : `Eliminado en ${ronda[0].toLowerCase()}${ronda.slice(1)}`;
+  const final = ronda === "Finales de la NBA";
+  const r = resumenSerie(asc.filter((j) => j.fase === ronda), 7, final ? "Campeón" : `${ronda}: avanzó`,
+    final ? "Finalista" : `Eliminado en ${ronda[0].toLowerCase()}${ronda.slice(1)}`);
+  return r.startsWith("va ") ? `${ronda}: ${r}` : r;
 }
 
 // La NBA Cup es de partidos únicos: ganar un cruce es avanzar, no quedar eliminado.
@@ -444,10 +450,10 @@ async function escogido(inicio, previo, id) {
 
   const serie = por("W", "Serie final");
   if (serie.length) {
-    const g = serie.filter(ganado).length, campeon = g > serie.length - g;
-    comps.push(competicion("final", "LIDOM, Serie final", "copa", serie, campeon ? "Campeón" : "Subcampeón"));
+    const resumen = resumenSerie(serie, fin.find((g) => g.gameType === "W").gamesInSeries ?? 7, "Campeón", "Subcampeón");
+    comps.push(competicion("final", "LIDOM, Serie final", "copa", serie, resumen));
     // Solo el campeón de la LIDOM va a la Serie del Caribe, que se juega en febrero del año siguiente.
-    if (campeon) {
+    if (resumen === "Campeón") {
       const c = await protegido("caribe", previo, false, () => serieDelCaribe(inicio + 1));
       if (c) comps.push(c);
     }
